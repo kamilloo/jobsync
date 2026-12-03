@@ -1,3 +1,5 @@
+import { eligibilityStage, reviewAssessment } from "../../../fixtures/eligibility";
+import { normalizeAutomationRun } from "@/lib/backup/normalize";
 import {
   BACKUP_FORMAT_VERSION,
   ManifestSchema,
@@ -77,6 +79,34 @@ describe("data schema", () => {
       ],
     });
     expect(parsed.Job[0].createdAt).toBeInstanceOf(Date);
+  });
+
+  it.each([false, true])("round-trips JSON columns with new eligibility metadata=%s", (withEligibility) => {
+    const matchData = withEligibility
+      ? JSON.stringify({ analyzed: false, prerankScore: 0.63, eligibilityAssessment: reviewAssessment })
+      : JSON.stringify({ matchScore: 90, summary: "Strong match" });
+    const funnelStats = JSON.stringify([
+      { key: "fetched", label: "Fetched", count: 4 },
+      withEligibility ? eligibilityStage : { key: "eligibility", label: "Passed eligibility", count: 2 },
+    ]);
+    const input = {
+      Job: [{
+        id: "job", description: "Synthetic role", applied: false, jobType: "full-time", createdAt: "2026-01-01T00:00:00.000Z",
+        statusValue: "new", jobTitleId: "title", companyId: "company", matchData,
+        jobUrl: null, workplaceType: null, appliedDate: null, dueDate: null, jobSourceId: null,
+        salaryRange: null, locationId: null, resumeId: null, coverLetterId: null, automationId: null,
+        matchScore: null, discoveryStatus: null, discoveredAt: null, createdVia: null, descriptionCompleteness: null,
+      }],
+      AutomationRun: [{
+        id: "run", automationId: "automation", status: "cancelling", funnelStats,
+        startedAt: "2026-12-03T17:44:00.000Z",
+        jobsSearched: 4, jobsDeduplicated: 4, jobsProcessed: 0, jobsMatched: 0, jobsSaved: 0,
+        errorMessage: null, blockedReason: null, completedAt: null,
+      }],
+    };
+    const restored = BackupDataSchema.parse(JSON.parse(JSON.stringify(input)));
+    expect(restored.Job[0].matchData).toBe(matchData);
+    expect(normalizeAutomationRun(restored.AutomationRun[0]).funnelStats).toBe(funnelStats);
   });
 
   it("rejects a Job carrying statusId instead of statusValue", () => {

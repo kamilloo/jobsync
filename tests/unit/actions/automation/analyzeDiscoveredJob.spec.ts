@@ -1,3 +1,4 @@
+import { reviewAssessment } from "../../../fixtures/eligibility";
 import { analyzeDiscoveredJob } from "@/actions/automation/analyze";
 import { buildPrerankMatchData } from "@/lib/ai/jobMatch/matchResult";
 import prisma from "@/lib/db";
@@ -7,7 +8,7 @@ import { genAiRequestAttrs } from "@/lib/telemetry";
 
 vi.mock("@/lib/db", () => ({
   default: {
-    job: { findFirst: vi.fn(), update: vi.fn() },
+    job: { findFirst: vi.fn(), updateMany: vi.fn() },
     userSettings: { findUnique: vi.fn() },
   },
 }));
@@ -60,21 +61,25 @@ beforeEach(() => {
     matchData: buildPrerankMatchData({
       prerankScore: 0.4,
       prerankComponents: { titleScore: 1, keywordScore: 0, locScore: 0, titleHits: [], keywordHits: [] },
-    }),
+    }, reviewAssessment),
     automation: { resumeId: "res-1" },
   } as unknown as Awaited<ReturnType<typeof prisma.job.findFirst>>);
-  db.job.update.mockResolvedValue({} as Awaited<ReturnType<typeof prisma.job.update>>);
+  db.job.updateMany.mockResolvedValue({ count: 1 });
 });
 
 describe("analyze discovered job model", () => {
   it("overwrites a pre-ranked row and marks it analyzed", async () => {
     settings({ provider: "openai" });
     await analyzeDiscoveredJob("job-1");
-    const data = JSON.parse(db.job.update.mock.calls[0][0].data.matchData as string);
+    const data = JSON.parse(db.job.updateMany.mock.calls[0][0]!.data.matchData as string);
     expect(data).not.toHaveProperty("model");
     expect(data.analyzed).toBe(true);
-    expect(data).not.toHaveProperty("prerankScore");
-    expect(data).not.toHaveProperty("prerankComponents");
+    expect(data.prerankScore).toBe(0.4);
+    expect(data.prerankComponents.titleScore).toBe(1);
+    expect(data.eligibilityAssessment).toEqual(reviewAssessment);
+    expect(db.job.updateMany.mock.calls[0][0]?.where).toMatchObject({
+      AND: [{ id: "job-1", userId: "user-1", automationId: { not: null } }, { matchData: expect.any(String) }],
+    });
   });
 
   it("carries the job's own description completeness into the match", async () => {
@@ -84,7 +89,7 @@ describe("analyze discovered job model", () => {
       matchData: null, automation: { resumeId: "res-1" },
     } as unknown as Awaited<ReturnType<typeof prisma.job.findFirst>>);
     await analyzeDiscoveredJob("job-1");
-    const data = JSON.parse(db.job.update.mock.calls[0][0].data.matchData as string);
+    const data = JSON.parse(db.job.updateMany.mock.calls[0][0]!.data.matchData as string);
     expect(data.descriptionCompleteness).toBe("title-only");
   });
 

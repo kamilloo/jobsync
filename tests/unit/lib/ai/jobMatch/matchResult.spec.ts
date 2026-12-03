@@ -1,3 +1,4 @@
+import { reviewAssessment } from "../../../../fixtures/eligibility";
 import {
   buildLlmMatchData, buildPrerankMatchData, isAnalyzedMatch, parseMatchData,
   UNANALYZED_MATCH_FILTER, UNANALYZED_MATCH_MARKER,
@@ -44,4 +45,22 @@ it.each([null, undefined, "", "not json", "[1]", '"text"', "null", "0"])(
 
 it.each(["{}", '{"matchScore":80,"body":"x"}'])("treats legacy rows as analyzed (%s)", (raw) => {
   expect(isAnalyzedMatch(raw)).toBe(true);
+});
+
+it("parses eligibility independently on legacy analyzed and lexical-only rows", () => {
+  const valid = { ...scores, body: "x", ...prerank, eligibilityAssessment: reviewAssessment };
+  expect(parseMatchData(JSON.stringify(valid))).toEqual(valid);
+  expect(parseMatchData(buildPrerankMatchData(prerank, reviewAssessment))).toEqual({
+    ...prerank, analyzed: false, eligibilityAssessment: reviewAssessment,
+  });
+  for (const invalid of [
+    { ...reviewAssessment, assessedAt: "unknown" },
+    { ...reviewAssessment, eligibility: "rejected" },
+    { ...reviewAssessment, primary_rejection_reason_code: "future_code" },
+    { ...reviewAssessment, reasons: ["one", 2] },
+  ]) {
+    const parsed = parseMatchData(JSON.stringify({ ...valid, eligibilityAssessment: invalid }));
+    expect(parsed?.eligibilityAssessment).toBeUndefined();
+    expect(parsed).toMatchObject({ ...scores, body: "x", ...prerank });
+  }
 });

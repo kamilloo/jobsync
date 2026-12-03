@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { DescriptionCompleteness } from "@/models/job.model";
+import type { StoredEligibilityAssessment } from "./eligibility.schema";
 
 // RESUME REVIEW SCORES SCHEMA
 // The review body is free-form markdown; only the four scores are structured
@@ -57,8 +58,10 @@ export type PrerankComponents = {
 };
 
 // Persisted shape stored in Job.matchData (JSON string).
-export type JobMatchData = JobMatchScores & {
-  body: string;
+export type JobMatchData = Partial<JobMatchScores> & {
+  body?: string;
+  summary?: string; // Legacy match details.
+  eligibilityAssessment?: StoredEligibilityAssessment;
   resumeId?: string;
   resumeTitle?: string;
   matchedAt?: string;

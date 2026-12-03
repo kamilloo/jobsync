@@ -1,3 +1,5 @@
+import type { StoredEligibilityAssessment } from "@/models/eligibility.schema";
+import { summarizeEligibility } from "@/models/eligibilityDiagnostics";
 import { buildPrerankMatchData, buildLlmMatchData } from "@/lib/ai/jobMatch/matchResult";
 import type {
   Automation,
@@ -23,7 +25,6 @@ import {
   EligibilityError,
   evaluateEligibility,
   readEligibilityConfig,
-  type EligibilityAssessment,
 } from "./eligibility";
 import type { JobDetails } from "../types";
 
@@ -41,6 +42,12 @@ export async function runAtsRun(
   let jobsDeduplicated = 0;
   let boardErrors: BoardFailure[] = [];
   let evaluatingEligibility = false;
+  let completedFunnel: FunnelStage[] | undefined;
+  const discoveryFunnel = (located: number | null): FunnelStage[] => [
+    { key: "fetched", label: "Fetched", count: jobsSearched },
+    { key: "dedup", label: "New", count: jobsDeduplicated },
+    ...(located === null ? [] : [{ key: "located", label: "In location", count: located }]),
+  ];
 
   try {
     signal?.throwIfAborted();
@@ -157,7 +164,7 @@ export async function runAtsRun(
       });
     }
 
-    const approved = new Map<JobDetails, EligibilityAssessment>();
+    const approved = new Map<JobDetails, StoredEligibilityAssessment>();
     let candidates = dedupedJobs;
     let afterLocation: { deduped: number; located: number | null } | undefined;
 
@@ -188,20 +195,32 @@ export async function runAtsRun(
         throw new EligibilityError("count_mismatch", "Eligibility returned an unexpected number of assessments.");
       }
 
-      const counts = { eligible: 0, review: 0, rejected: 0 };
-      // The client validates the count and ordered URL-based identity for
-      // every chunk. Keep each complete assessment by job object for this run.
+      const assessedAt = new Date().toISOString();
+      const diagnostics = summarizeEligibility(assessments);
+      // The client has validated ordered identities for every chunk.
       assessments.forEach((assessment, index) => {
-        counts[assessment.eligibility]++;
         if (assessment.eligibility !== "rejected") {
-          approved.set(toEvaluate[index], assessment);
+          approved.set(toEvaluate[index], {
+            ...assessment,
+            eligibility: assessment.eligibility,
+            assessedAt,
+          });
         }
       });
       candidates = [...approved.keys()];
+      completedFunnel = [
+        ...discoveryFunnel(afterLocation.located),
+        {
+          key: "eligibility",
+          label: "Passed eligibility",
+          count: diagnostics.passing,
+          eligibilityDiagnostics: { ...diagnostics, ...(boardErrors.length > 0 && { partialBoards: true }) },
+        },
+      ];
       automationLogger.log(
         automation.id,
         "info",
-        `${label} Eligibility evaluated ${toEvaluate.length} jobs: ${counts.eligible} eligible, ${counts.review} for review, ${counts.rejected} rejected, ${approved.size} passing`,
+        `${label} Eligibility evaluated ${toEvaluate.length} jobs: ${diagnostics.eligible} eligible, ${diagnostics.review} for review, ${diagnostics.rejected} rejected, ${approved.size} passing`,
       );
     }
     evaluatingEligibility = false;
@@ -255,26 +274,13 @@ export async function runAtsRun(
       );
     }
 
+    const relevantStage = { key: "floor", label: "Relevant", count: pipeline.funnel.relevant };
+    completedFunnel?.push(relevantStage);
     const buildFunnel = (analyzed: number, highlighted: number): string => {
-      const stages: FunnelStage[] = [
-        { key: "fetched", label: "Fetched", count: jobsSearched },
-        { key: "dedup", label: "New", count: jobsDeduplicated },
+      const stages = completedFunnel?.slice() ?? [
+        ...discoveryFunnel(pipeline.funnel.located),
+        relevantStage,
       ];
-      if (pipeline.funnel.located !== null) {
-        stages.push({
-          key: "located",
-          label: "In location",
-          count: pipeline.funnel.located,
-        });
-      }
-      if (eligibilityConfig.enabled) {
-        stages.push({ key: "eligibility", label: "Passed eligibility", count: approved.size });
-      }
-      stages.push({
-        key: "floor",
-        label: "Relevant",
-        count: pipeline.funnel.relevant,
-      });
       stages.push({ key: "analyzed", label: "Analyzed", count: analyzed });
       stages.push({
         key: "highlighted",
@@ -341,6 +347,43 @@ export async function runAtsRun(
     let belowThreshold = 0;
     let aiError: string | null = null;
 
+    const saveCandidate = async (
+      scored: ScoredJob,
+      matchScore: number,
+      buildMatchData: (assessment?: StoredEligibilityAssessment) => string,
+    ) => {
+      try {
+        const assessment = approved.get(scored.job);
+        if (eligibilityConfig.enabled && !assessment) {
+          throw new Error("Missing validated eligibility assessment for ATS save");
+        }
+        const { saved, tagsApplied } = await persistDiscoveredJob(
+          automation,
+          scored.job,
+          matchScore,
+          buildMatchData(assessment),
+          skillTerms,
+        );
+        if (saved) {
+          jobsSaved++;
+          if (tagsApplied > 0) jobsTagged++;
+        }
+      } catch (error) {
+        log.error("[ATS] Failed to save listing", {
+          "automation.id": automation.id,
+          provider: provider.label,
+          error: String(error),
+        });
+      }
+    };
+    const saveUnanalyzed = (scored: ScoredJob) =>
+      saveCandidate(scored, scalePrerank(scored.score), (assessment) =>
+        buildPrerankMatchData({
+          prerankScore: scored.score,
+          prerankComponents: scored.components,
+        }, assessment),
+      );
+
     // Save the un-analyzed tier (floor survivors beyond the top-K).
     if (signal?.aborted) {
       automationLogger.log(
@@ -352,28 +395,7 @@ export async function runAtsRun(
     if (config.saveUnanalyzed) {
       for (const scored of pipeline.toSaveUnanalyzed) {
         if (signal?.aborted) break;
-        try {
-          const { saved, tagsApplied } = await persistDiscoveredJob(
-            automation,
-            scored.job,
-            scalePrerank(scored.score),
-            buildPrerankMatchData({
-              prerankScore: scored.score,
-              prerankComponents: scored.components,
-            }),
-            skillTerms,
-          );
-          if (saved) {
-            jobsSaved++;
-            if (tagsApplied > 0) jobsTagged++;
-          }
-        } catch (err) {
-          log.error("[ATS] Failed to save listing", {
-            "automation.id": automation.id,
-            provider: provider.label,
-            error: String(err),
-          });
-        }
+        await saveUnanalyzed(scored);
       }
     }
 
@@ -390,33 +412,8 @@ export async function runAtsRun(
       // after all dispatched tasks settle.
       if (signal?.aborted) return;
 
-      const saveUnanalyzed = async () => {
-        try {
-          const { saved, tagsApplied } = await persistDiscoveredJob(
-            automation,
-            scored.job,
-            scalePrerank(scored.score),
-            buildPrerankMatchData({
-              prerankScore: scored.score,
-              prerankComponents: scored.components,
-            }),
-            skillTerms,
-          );
-          if (saved) {
-            jobsSaved++;
-            if (tagsApplied > 0) jobsTagged++;
-          }
-        } catch (err) {
-          log.error("[ATS] Failed to save listing", {
-            "automation.id": automation.id,
-            provider: provider.label,
-            error: String(err),
-          });
-        }
-      };
-
       if (aiError) {
-        await saveUnanalyzed();
+        await saveUnanalyzed(scored);
         return;
       }
 
@@ -455,7 +452,7 @@ export async function runAtsRun(
             `${label} LLM match failed: ${matchResult.error}`,
           );
         }
-        await saveUnanalyzed();
+        await saveUnanalyzed(scored);
         return;
       }
 
@@ -473,33 +470,18 @@ export async function runAtsRun(
 
       if (!isStrong) return;
 
-      try {
-        const { saved, tagsApplied } = await persistDiscoveredJob(
-          automation,
-          scored.job,
-          matchResult.score,
-          buildLlmMatchData({
-            scores: matchResult.data,
-            body: matchResult.data.body,
-            resume,
-            matchedAt: new Date(),
-            provider: ai.provider,
-            model: ai.modelName,
-            prerank: { prerankScore: scored.score, prerankComponents: scored.components },
-          }),
-          skillTerms,
-        );
-        if (saved) {
-          jobsSaved++;
-          if (tagsApplied > 0) jobsTagged++;
-        }
-      } catch (err) {
-        log.error("[ATS] Failed to save analyzed job", {
-          "automation.id": automation.id,
-          provider: provider.label,
-          error: String(err),
-        });
-      }
+      await saveCandidate(scored, matchResult.score, (eligibilityAssessment) =>
+        buildLlmMatchData({
+          scores: matchResult.data,
+          body: matchResult.data.body,
+          resume,
+          matchedAt: new Date(),
+          provider: ai.provider,
+          model: ai.modelName,
+          prerank: { prerankScore: scored.score, prerankComponents: scored.components },
+          eligibilityAssessment,
+        }),
+      );
     };
 
     await Promise.allSettled(
@@ -539,7 +521,7 @@ export async function runAtsRun(
     automationLogger.endRun(automation.id);
 
     return await finalizeRun(runId, {
-      ...(signal?.aborted ? { status: "cancelled" as const } : outcome(aiError)),
+      ...(signal?.aborted ? { status: "cancelled" as const, boardErrors } : outcome(aiError)),
       funnelStats: buildFunnel(analyzed, highlighted),
       jobsSearched,
       jobsDeduplicated,
@@ -548,6 +530,7 @@ export async function runAtsRun(
       jobsSaved,
     });
   } catch (error) {
+    const funnelStats = completedFunnel && JSON.stringify(completedFunnel);
     const eligibilityCode = error instanceof EligibilityError ? error.code : undefined;
     if (
       signal?.aborted ||
@@ -558,6 +541,7 @@ export async function runAtsRun(
       automationLogger.endRun(automation.id);
       return await finalizeRun(runId, {
         status: "cancelled",
+        funnelStats,
         boardErrors,
         jobsSearched,
         jobsDeduplicated,
@@ -586,9 +570,10 @@ export async function runAtsRun(
     return await finalizeRun(runId, {
       status: "failed",
       errorMessage: message,
-      ...(eligibilityFailure && { boardErrors }),
-      jobsSearched: eligibilityFailure ? jobsSearched : 0,
-      jobsDeduplicated: eligibilityFailure ? jobsDeduplicated : 0,
+      funnelStats,
+      ...((eligibilityFailure || completedFunnel) && { boardErrors }),
+      jobsSearched: eligibilityFailure || completedFunnel ? jobsSearched : 0,
+      jobsDeduplicated: eligibilityFailure || completedFunnel ? jobsDeduplicated : 0,
       jobsProcessed: 0,
       jobsMatched: 0,
       jobsSaved: 0,

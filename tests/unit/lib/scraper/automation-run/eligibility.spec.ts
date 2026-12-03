@@ -99,6 +99,39 @@ describe("eligibility configuration", () => {
 });
 
 describe("evaluateEligibility", () => {
+  it.each([
+    "role_outside_target",
+    "excluded_company",
+    "excluded_specialty_or_frontend_role",
+    "explicit_location_restriction_or_hybrid_posting",
+    "location_excludes_poland",
+    "mandatory_office_or_nonremote",
+    "future_code",
+    "a".repeat(128),
+    undefined,
+  ])("retains authoritative or omitted rejection attribution (%s)", async (code) => {
+    const verdict = {
+      ...assessment(job.url, "rejected"),
+      ...(code !== undefined && { primary_rejection_reason_code: code }),
+    };
+    fetchMock.mockResolvedValueOnce(batch(verdict));
+    await expect(evaluateEligibility([job])).resolves.toStrictEqual([verdict]);
+  });
+
+  it.each([null, 8, "", "   ", "a".repeat(129)])("rejects an invalid supplied reason code (%s)", async (code) => {
+    fetchMock.mockResolvedValueOnce(Response.json({
+      assessments: [{ ...assessment(job.url, "rejected"), primary_rejection_reason_code: code }],
+    }));
+    await expect(evaluateEligibility([job])).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
+  it.each(["eligible", "review"] as const)("rejects an inconsistent code on a passing %s assessment", async (status) => {
+    fetchMock.mockResolvedValueOnce(batch({
+      ...assessment(job.url, status), primary_rejection_reason_code: "excluded_company",
+    }));
+    await expect(evaluateEligibility([job])).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
   it("returns an empty result without HTTP or configuration validation", async () => {
     vi.stubEnv("ELIGIBILITY_API_URL", undefined);
     await expect(evaluateEligibility([])).resolves.toEqual([]);

@@ -2,23 +2,10 @@ import "server-only";
 import { z } from "zod";
 import type { JobDetails } from "../types";
 
-const eligibility = z.enum(["eligible", "review", "rejected"]);
-const score = z.number().int().min(0).max(100);
-const assessmentSchema = z.object({
-  key: z.string().min(1),
-  eligibility,
-  score,
-  ai_transition_score: score,
-  reasons: z.array(z.string()),
-  concerns: z.array(z.string()),
-  evidence: z.array(z.string()),
-  ai_analyzed: z.boolean(),
-  ai_backend: z.enum(["gemini", "agent"]).nullable(),
-  eligibility_factors: z.object({ location: eligibility, remote: eligibility }),
-});
-const batchResponseSchema = z.object({ assessments: z.array(assessmentSchema) });
+import { eligibilityAssessmentSchema, type EligibilityAssessment } from "@/models/eligibility.schema";
+export type { EligibilityAssessment } from "@/models/eligibility.schema";
 
-export type EligibilityAssessment = z.infer<typeof assessmentSchema>;
+const batchResponseSchema = z.object({ assessments: z.array(eligibilityAssessmentSchema) });
 
 export type EligibilityErrorCode =
   | "configuration"

@@ -19,7 +19,8 @@ import {
 } from "lucide-react";
 import type { DiscoveredJob } from "@/models/automation.model";
 import { getWorkplaceTypeLabel } from "@/models/job.model";
-import { isAnalyzed, getPrerankPercent } from "./matchData";
+import { parseMatchData } from "@/lib/ai/jobMatch/matchResult";
+import { EligibilityBadge } from "../EligibilityDetails";
 
 interface DiscoveredJobRowProps {
   job: DiscoveredJob;
@@ -40,8 +41,11 @@ export function DiscoveredJobRow({
   onAccept,
   onDismiss,
 }: DiscoveredJobRowProps) {
-  const analyzed = isAnalyzed(job);
-  const prerankPercent = getPrerankPercent(job);
+  const matchData = parseMatchData(job.matchData);
+  const analyzed = matchData?.analyzed !== false;
+  const assessment = matchData?.eligibilityAssessment;
+  const rawPrerank = matchData?.prerankScore;
+  const prerankPercent = rawPrerank == null ? null : Math.round(rawPrerank * 100);
 
   return (
     <TableRow>
@@ -53,6 +57,7 @@ export function DiscoveredJobRow({
           >
             {job.JobTitle.label}
           </span>
+          {assessment && <EligibilityBadge status={assessment.eligibility} />}
           {job.jobUrl && (
             <a
               href={job.jobUrl}

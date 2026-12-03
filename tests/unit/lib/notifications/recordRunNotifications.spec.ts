@@ -66,8 +66,13 @@ describe("recordRunNotifications", () => {
   });
 
   it("writes nothing for a cancelled run", async () => {
-    await recordRunNotifications("run-1", { ...base, status: "cancelled" });
+    await recordRunNotifications("run-1", {
+      ...base,
+      status: "cancelled",
+      boardErrors: [{ token: "a", name: "A", reason: "Board 'a' timed out" }],
+    });
     expect(db.notification.create).not.toHaveBeenCalled();
+    expect(db.notification.update).not.toHaveBeenCalled();
   });
 
   it("adds a red error row when the AI went down mid-run", async () => {

@@ -31,6 +31,7 @@ import {
   analyzeDiscoveredJob,
 } from "@/actions/automation.actions";
 import { MatchDetails } from "./MatchDetails";
+import { EligibilityDetails } from "./EligibilityDetails";
 import { PrerankBreakdown } from "./PrerankBreakdown";
 import { TipTapContentViewer } from "@/components/TipTapContentViewer";
 import { CircularScore } from "@/components/CircularScore";
@@ -183,6 +184,8 @@ export function DiscoveredJobDetail({
                 </span>
               )}
             </div>
+
+            {matchData?.eligibilityAssessment && <EligibilityDetails assessment={matchData.eligibilityAssessment} />}
 
             {matchData?.prerankScore != null && (
               <PrerankBreakdown

@@ -1,3 +1,4 @@
+import { reviewAssessment } from "../../../fixtures/eligibility";
 import React from "react";
 import JobDetails from "@/components/myjobs/JobDetails";
 import { JobResponse, Tag } from "@/models/job.model";
@@ -664,4 +665,28 @@ describe("JobDetails – company link", () => {
       screen.getByRole("link", { name: "Acme Corp" }).parentElement,
     ).toHaveTextContent("Acme Corp · Remote · Full-time");
   });
+});
+
+it("shows deterministic eligibility on an accepted job before any AI analysis", () => {
+  render(<JobDetails {...baseProps} job={makeJob({
+    discoveryStatus: "accepted", matchScore: 63,
+    matchData: JSON.stringify({ analyzed: false, prerankScore: 0.63, eligibilityAssessment: reviewAssessment }),
+  })} />);
+  const region = within(screen.getByRole("region", { name: "Eligibility" }));
+  expect(region.getByText("Deterministic fit · 51/100")).toBeInTheDocument();
+  expect(region.getByText(reviewAssessment.reasons[0])).toBeInTheDocument();
+  expect(region.getByText(reviewAssessment.concerns[0])).toBeInTheDocument();
+  expect(region.getByText("Location").nextElementSibling).toHaveTextContent("Eligible");
+  expect(region.getByText("Remote").nextElementSibling).toHaveTextContent("Review");
+  expect(region.getByText(/Dec 3, 2026/)).toHaveAttribute("datetime", reviewAssessment.assessedAt);
+  expect(screen.queryByTestId("circular-score")).toBeNull();
+});
+
+it.each([null, { eligibility: "review", score: 51 }])("omits eligibility details for missing or invalid metadata", (assessment) => {
+  render(<JobDetails {...baseProps} job={makeJob({
+    matchData: JSON.stringify({ matchScore: 90, eligibilityAssessment: assessment }),
+    matchScore: 90,
+  })} />);
+  expect(screen.queryByRole("region", { name: "Eligibility" })).toBeNull();
+  expect(screen.getByTestId("circular-score")).toHaveTextContent("90%");
 });
