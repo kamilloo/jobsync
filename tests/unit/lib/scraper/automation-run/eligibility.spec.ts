@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  EligibilityError,
   evaluateEligibility,
   readEligibilityConfig,
   type EligibilityAssessment,
@@ -104,6 +105,13 @@ describe("evaluateEligibility", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("returns an empty result for a cancelled caller when disabled", async () => {
+    vi.stubEnv("ELIGIBILITY_ENABLED", "false");
+    const signal = AbortSignal.abort();
+    await expect(evaluateEligibility([job], { signal })).resolves.toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("maps supported fields only and does not infer listing verification", async () => {
     const posting = {
       ...job,
@@ -158,10 +166,23 @@ describe("evaluateEligibility", () => {
       .toEqual(["https://example.com/", "https://example.com/Jobs/123/"]);
   });
 
-  it("fails safely on an invalid job URL", async () => {
-    await expect(evaluateEligibility([{ ...job, url: "file:///private" }])).rejects.toMatchObject({
+  it.each([
+    ["missing URL", undefined],
+    ["null URL", null],
+    ["numeric URL", 42],
+    ["URL object", new URL("https://example.com/private")],
+    ["blank URL", " "],
+    ["missing protocol", "example.com/private"],
+    ["unsupported protocol", "file:///private"],
+    ["invalid host", "https://[private"],
+    ["embedded credentials", "https://user:private@example.com"],
+  ] as const)("rejects a malformed runtime job URL (%s) before HTTP", async (_label, url) => {
+    const invalidJob = { ...job, url } as JobDetails;
+    const result = evaluateEligibility([job, invalidJob]);
+    await expect(result).rejects.toBeInstanceOf(EligibilityError);
+    await expect(result).rejects.toMatchObject({
       code: "invalid_job_url",
-      message: expect.not.stringContaining("/private"),
+      message: "Eligibility job at index 1 must have an HTTP(S) URL without credentials.",
     });
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -251,6 +272,27 @@ describe("evaluateEligibility", () => {
     await vi.advanceTimersByTimeAsync(12);
     await assertion;
   });
+
+  it.each(["timeout first", "caller first"])(
+    "reports caller cancellation when both signals abort before the failure is handled (%s)",
+    async (order) => {
+      vi.useFakeTimers();
+      vi.stubEnv("ELIGIBILITY_API_TIMEOUT_MS", "12");
+      const controller = new AbortController();
+      fetchMock.mockImplementationOnce((_input, options) => new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => {
+          if (order === "timeout first") controller.abort("private reason");
+          reject(options.signal?.reason);
+        }, { once: true });
+      }));
+
+      const assertion = expect(evaluateEligibility([job], { signal: controller.signal }))
+        .rejects.toMatchObject({ code: "cancelled", message: "Eligibility evaluation was cancelled." });
+      if (order === "caller first") controller.abort("private reason");
+      vi.advanceTimersByTime(12);
+      await assertion;
+    },
+  );
 
   it("keeps the request timeout active while reading the body", async () => {
     vi.useFakeTimers();

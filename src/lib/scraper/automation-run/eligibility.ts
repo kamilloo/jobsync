@@ -48,9 +48,11 @@ export type EligibilityConfig =
   | { enabled: false }
   | { enabled: true; endpoint: URL; timeoutMs: number; batchSize: number };
 
-function httpUrl(value: string | undefined): URL | undefined {
-  if (!value || !/^https?:\/\//i.test(value)) return;
-  const parsed = URL.parse(value);
+function httpUrl(value: unknown): URL | undefined {
+  if (typeof value !== "string") return;
+  const trimmed = value.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return;
+  const parsed = URL.parse(trimmed);
   if (parsed && (parsed.protocol === "https:" || parsed.protocol === "http:")) {
     return parsed;
   }
@@ -80,7 +82,7 @@ export function readEligibilityConfig(
     throw new EligibilityError("configuration", "ELIGIBILITY_ENABLED must be true or false.");
   }
 
-  const endpoint = httpUrl(env.ELIGIBILITY_API_URL?.trim());
+  const endpoint = httpUrl(env.ELIGIBILITY_API_URL);
   if (!endpoint || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
     throw new EligibilityError("configuration", "ELIGIBILITY_API_URL must be an HTTP(S) base URL without credentials, query, or fragment.");
   }
@@ -95,7 +97,7 @@ export function readEligibilityConfig(
 }
 
 function mapJob(job: JobDetails, index: number) {
-  const url = httpUrl(job.url.trim());
+  const url = httpUrl(job?.url);
   if (!url || url.username || url.password) {
     throw new EligibilityError("invalid_job_url", `Eligibility job at index ${index} must have an HTTP(S) URL without credentials.`);
   }
@@ -166,11 +168,9 @@ async function requestBatch(
     requestSignal.throwIfAborted();
     return parseBatch(payload, jobs, offset);
   } catch (error) {
-    if (requestSignal.aborted) {
-      if (timeout.signal.aborted && requestSignal.reason === timeout.signal.reason) {
-        throw new EligibilityError("timeout", `Eligibility request timed out for batch starting at index ${offset}.`);
-      }
-      throw cancelled();
+    if (signal?.aborted) throw cancelled();
+    if (timeout.signal.aborted) {
+      throw new EligibilityError("timeout", `Eligibility request timed out for batch starting at index ${offset}.`);
     }
     if (error instanceof EligibilityError) throw error;
     if (readingBody && error instanceof SyntaxError) {
