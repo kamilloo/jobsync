@@ -12,14 +12,8 @@ import type { JobMatchData } from "@/models/ai.schemas";
 // further strips unrecognized tags, so the rendered analysis is safe.
 const md = new MarkdownIt({ html: false, linkify: false, breaks: true });
 
-// Legacy matches saved before the markdown refactor have a structured `summary`
-// instead of a `body`. Show what we can rather than rendering blank.
-interface LegacyMatchData {
-  summary?: string;
-}
-
 interface MatchDetailsProps {
-  matchData: (JobMatchData & LegacyMatchData) | null;
+  matchData: JobMatchData | null;
   discoveredAt?: Date;
 }
 

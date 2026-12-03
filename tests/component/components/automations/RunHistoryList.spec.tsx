@@ -1,4 +1,6 @@
-import { render, screen, waitFor, act } from "@testing-library/react";
+import { eligibilityStage } from "../../../fixtures/eligibility";
+import userEvent from "@testing-library/user-event";
+import { render, screen, waitFor, act, within } from "@testing-library/react";
 import { RunHistoryList } from "@/components/automations/RunHistoryList";
 import type { AutomationRun } from "@/models/automation.model";
 
@@ -129,4 +131,58 @@ describe("RunHistoryList", () => {
 
     expect(onLoadMore).not.toHaveBeenCalled();
   });
+});
+
+it.each([
+  ["completed", null],
+  ["completed_with_errors", "1 of 2 boards unreachable"],
+  ["cancelled", null],
+  ["failed", "Ranking failed"],
+] as const)("shows completed diagnostics with terminal status %s", async (status, errorMessage) => {
+  renderList({ runs: [makeRun({ status, errorMessage, funnelStats: JSON.stringify([eligibilityStage]) })] });
+  expect(screen.getByText(status.replace("_", " "))).toBeInTheDocument();
+  expect(screen.getByText(/Passed eligibility/)).toHaveTextContent("Passed eligibility 2");
+  const section = within(screen.getByRole("region", { name: "Eligibility diagnostics" }));
+  expect(section.getByText("Evaluated").nextElementSibling).toHaveTextContent("4");
+  for (const label of ["Eligible", "Review", "Rejected", "Passing"]) {
+    expect(section.getByText(label).nextElementSibling).toHaveTextContent(label === "Passing" || label === "Rejected" ? "2" : "1");
+  }
+  expect(section.getByText("Rejection rate").nextElementSibling).toHaveTextContent("50%");
+  const disclosure = section.getByText("Primary rejection reasons");
+  expect(disclosure.parentElement).not.toHaveAttribute("open");
+  await userEvent.click(disclosure);
+  expect(disclosure.parentElement).toHaveAttribute("open");
+  expect(section.getByText(/Unrecognized eligibility reason/).nextElementSibling).toHaveTextContent("1");
+  expect(section.getByText("Reason unavailable from the eligibility service").nextElementSibling).toHaveTextContent("1");
+  expect(Boolean(section.queryByText(/reachable boards/))).toBe(status === "completed_with_errors");
+});
+
+it("renders an empty complete evaluation without a percentage", () => {
+  const stage = { ...eligibilityStage, count: 0, eligibilityDiagnostics: {
+    version: 1, evaluated: 0, eligible: 0, review: 0, rejected: 0, passing: 0,
+    rejectionRate: null, rejectionCountsByReason: [],
+  } };
+  renderList({ runs: [makeRun({ funnelStats: JSON.stringify([stage]) })] });
+  expect(screen.getByText("No jobs evaluated")).toBeInTheDocument();
+  expect(screen.queryByText("Rejection rate")).toBeNull();
+});
+
+it.each([undefined, { ...eligibilityStage.eligibilityDiagnostics, version: 2 }])(
+  "keeps the existing funnel for historical or unsupported eligibility data", (eligibilityDiagnostics) => {
+    renderList({ runs: [makeRun({ funnelStats: JSON.stringify([{ ...eligibilityStage, eligibilityDiagnostics }]) })] });
+    expect(screen.getByText(/Passed eligibility/)).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Eligibility diagnostics" })).toBeNull();
+  },
+);
+
+it("labels an eligibility failure while keeping the safe error code", () => {
+  renderList({ runs: [makeRun({ status: "failed", errorMessage: "eligibility_http" })] });
+  expect(screen.getByText(/Eligibility evaluation failed/)).toHaveTextContent("eligibility_http");
+  expect(screen.queryByRole("region", { name: "Eligibility diagnostics" })).toBeNull();
+});
+
+it("omits eligibility UI for disabled runs", () => {
+  renderList({ runs: [makeRun({ funnelStats: JSON.stringify([{ key: "fetched", label: "Fetched", count: 4 }]) })] });
+  expect(screen.queryByText(/Passed eligibility/)).toBeNull();
+  expect(screen.queryByRole("region", { name: "Eligibility diagnostics" })).toBeNull();
 });

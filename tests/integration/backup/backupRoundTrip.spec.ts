@@ -9,6 +9,11 @@ import { importBackup } from "@/lib/backup/import";
 import { listSnapshots, readSnapshot } from "@/lib/backup/snapshot";
 import { dropTestSchema, seedAccount } from "./helpers/backupTestDb";
 
+import { eligibilityStage, reviewAssessment } from "../../fixtures/eligibility";
+
+const storedMatchData = JSON.stringify({ analyzed: false, prerankScore: 0.63, eligibilityAssessment: reviewAssessment });
+const storedFunnel = JSON.stringify([{ key: "fetched", label: "Fetched", count: 4 }, eligibilityStage]);
+
 // Async so the helper can be pulled in with a dynamic import — `require` is
 // not defined in a Vite-transformed ESM test file.
 const ctx = await vi.hoisted(async () => {
@@ -126,6 +131,7 @@ async function seedFullAccount() {
     data: {
       userId,
       description: "A job",
+      matchData: storedMatchData,
       jobType: "full-time",
       createdAt: new Date(),
       statusId: status.id,
@@ -213,7 +219,7 @@ async function seedFullAccount() {
   });
   // A run left mid-flight in the backup, which must not survive as running.
   await prisma.automationRun.create({
-    data: { automationId: automation.id, status: "cancelling" },
+    data: { automationId: automation.id, status: "cancelling", funnelStats: storedFunnel },
   });
 
   // Rows the wipe must not touch, and one it must.
@@ -276,6 +282,7 @@ describe.skipIf(!ctx)("backup round trip", () => {
     expect(job.Company.label).toBe("Acme");
     expect(job.Status.value).toBe("applied");
     expect(job.Notes).toHaveLength(1);
+    expect(job.matchData).toBe(storedMatchData);
 
     const question = await prisma.question.findFirstOrThrow({
       where: { createdBy: userId },
@@ -311,6 +318,7 @@ describe.skipIf(!ctx)("backup round trip", () => {
     });
     expect(run.status).toBe("failed");
     expect(run.errorMessage).toBe("interrupted");
+    expect(run.funnelStats).toBe(storedFunnel);
 
     const automation = await prisma.automation.findFirstOrThrow({ where: { userId } });
     expect(automation.status).toBe("active");

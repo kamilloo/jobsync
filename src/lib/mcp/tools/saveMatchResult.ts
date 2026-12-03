@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { writeMatchResult } from "@/lib/ai/jobMatch/writeMatchResult";
 import prisma from "@/lib/db";
 import { APP_CONSTANTS } from "@/lib/constants";
 import { McpSaveMatchResultSchema } from "@/models/mcp.schema";
@@ -54,8 +55,9 @@ export async function handleSaveMatchResult(
 
   // Same scope as the update below, so a job the caller can't write to
   // never leaks its completeness through this read either.
+  const where = { id: input.jobId, userId, createdVia: { not: null } };
   const job = await prisma.job.findFirst({
-    where: { id: input.jobId, userId, createdVia: { not: null } },
+    where,
     select: { descriptionCompleteness: true },
   });
 
@@ -71,15 +73,7 @@ export async function handleSaveMatchResult(
   });
 
   try {
-    await prisma.job.update({
-      where: { id: input.jobId, userId, createdVia: { not: null } },
-      data: {
-        matchScore: parsed.scores.matchScore,
-        matchData,
-      },
-    });
-  } catch (error: any) {
-    if (error?.code === "P2025") {
+    if (!await writeMatchResult(where, parsed.scores.matchScore, matchData)) {
       return {
         content: [
           {
@@ -89,6 +83,7 @@ export async function handleSaveMatchResult(
         ],
       };
     }
+  } catch (error: any) {
     return {
       content: [{ type: "text", text: `Error: ${error?.message ?? "Unknown error"}` }],
     };

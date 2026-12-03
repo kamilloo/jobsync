@@ -1,3 +1,5 @@
+import type { EligibilityDiagnostics } from "./eligibilityDiagnostics";
+
 // Automation types and interfaces
 
 export type AutomationStatus = "active" | "paused";
@@ -101,6 +103,7 @@ export interface FunnelStage {
   key: string;
   label: string;
   count: number;
+  eligibilityDiagnostics?: EligibilityDiagnostics;
 }
 
 export interface AutomationRun {

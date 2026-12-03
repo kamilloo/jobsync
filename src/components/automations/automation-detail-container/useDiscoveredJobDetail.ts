@@ -18,7 +18,7 @@ export function useDiscoveredJobDetail() {
     if (result.success && result.data) {
       setSelectedJob(result.data);
       setSelectedJobMatchData(
-        result.data.parsedMatchData as JobMatchData | null,
+        result.data.parsedMatchData,
       );
       setDetailOpen(true);
     } else {

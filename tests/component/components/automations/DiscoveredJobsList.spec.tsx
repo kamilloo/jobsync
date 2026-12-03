@@ -1,4 +1,5 @@
-import { render, screen, waitFor, act } from "@testing-library/react";
+import { reviewAssessment } from "../../../fixtures/eligibility";
+import { render, screen, waitFor, act, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { DiscoveredJobsList } from "@/components/automations/DiscoveredJobsList";
 import type { DiscoveredJob } from "@/models/automation.model";
@@ -218,4 +219,32 @@ describe("DiscoveredJobsList", () => {
 
     expect(onStatusFilterChange).toHaveBeenCalledWith(["accepted"]);
   });
+});
+
+it("shows eligibility beside job metadata independently of score and Analyze", () => {
+  renderList({ totalJobs: 4, jobs: [
+    makeJob({
+      matchScore: 97,
+      matchData: JSON.stringify({ analyzed: true, eligibilityAssessment: reviewAssessment }),
+    }),
+    makeJob({
+      id: "job-2", JobTitle: { label: "Data Engineer" },
+      matchData: JSON.stringify({ analyzed: false, prerankScore: 0.63, eligibilityAssessment: {
+        ...reviewAssessment, eligibility: "eligible",
+      } }),
+    }),
+    makeJob({ id: "job-3", JobTitle: { label: "Legacy role" } }),
+    makeJob({ id: "job-4", JobTitle: { label: "Invalid assessment role" },
+      matchData: JSON.stringify({ eligibilityAssessment: { eligibility: "eligible" } }),
+    }),
+  ] });
+  const review = within(screen.getByText("Software Engineer").closest("tr")!);
+  expect(review.getByText("Review")).toBeInTheDocument();
+  expect(review.getByText(/97/)).toBeInTheDocument();
+  const eligible = within(screen.getByText("Data Engineer").closest("tr")!);
+  expect(eligible.getByText("Eligible")).toBeInTheDocument();
+  expect(eligible.getByRole("button", { name: "Analyze" })).toBeEnabled();
+  for (const title of ["Legacy role", "Invalid assessment role"]) {
+    expect(within(screen.getByText(title).closest("tr")!).queryByText(/^(Review|Eligible)$/)).toBeNull();
+  }
 });

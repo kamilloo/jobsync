@@ -31,6 +31,7 @@ import {
 import { NotesSection } from "./NotesSection";
 import { useState, useMemo } from "react";
 import { MatchDetails } from "../automations/MatchDetails";
+import { EligibilityDetails } from "@/components/automations/EligibilityDetails";
 import { parseMatchData } from "@/lib/ai/jobMatch/matchResult";
 import { DeleteAlertDialog } from "../DeleteAlertDialog";
 import { AddJob } from "./AddJob";
@@ -236,6 +237,8 @@ function JobDetails({
           currentStatus={currentStatus}
           matchData={parsedMatchData}
         />
+
+        {parsedMatchData?.eligibilityAssessment && <EligibilityDetails assessment={parsedMatchData.eligibilityAssessment} />}
 
         <Tabs value={activeTab} onValueChange={handleTabChange}>
           <TabsList className="w-full justify-start overflow-x-auto">

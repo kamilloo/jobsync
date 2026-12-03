@@ -1,5 +1,5 @@
 "use server";
-import prisma from "@/lib/db";
+import { writeMatchResult } from "@/lib/ai/jobMatch/writeMatchResult";
 import { handleError } from "@/lib/utils";
 import { JobStatus } from "@/models/job.model";
 import { revalidatePath } from "next/cache";
@@ -35,10 +35,9 @@ export const saveJobMatchResult = async (
   try {
     const user = await requireUser();
 
-    await prisma.job.update({
-      where: { id: jobId, userId: user.id },
-      data: { matchScore, matchData },
-    });
+    if (!await writeMatchResult({ id: jobId, userId: user.id }, matchScore, matchData)) {
+      throw new Error("Job not found");
+    }
 
     return { success: true };
   } catch (error) {

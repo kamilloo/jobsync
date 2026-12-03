@@ -34,7 +34,9 @@ import {
   Loader2,
   Trash2,
 } from "lucide-react";
-import type { AutomationRun, FunnelStage } from "@/models/automation.model";
+import type { AutomationRun } from "@/models/automation.model";
+import { parseFunnel } from "@/lib/scraper/parseFunnel";
+import { RunEligibilityDetails } from "./RunEligibilityDetails";
 import { DeleteAlertDialog } from "@/components/DeleteAlertDialog";
 import { deleteAutomationRun } from "@/actions/automation.actions";
 import { toastSuccess, toastError } from "@/lib/toast";
@@ -47,16 +49,6 @@ interface RunHistoryListProps {
   loadingMore: boolean;
   onLoadMore: () => void;
   onDelete?: () => void;
-}
-
-function parseFunnel(funnelStats: string | null): FunnelStage[] {
-  if (!funnelStats) return [];
-  try {
-    const parsed = JSON.parse(funnelStats);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
 }
 
 const STATUS_CONFIG = {
@@ -169,7 +161,7 @@ export function RunHistoryList({
             <RecordsCount count={runs.length} total={totalRuns} label="runs" />
           )}
         </CardHeader>
-        <CardContent className="overflow-x-auto">
+        <CardContent className="@container overflow-x-auto">
           <Table>
             <TableHeader>
               <TableRow>
@@ -198,6 +190,8 @@ export function RunHistoryList({
                     )
                   : null;
                 const funnel = parseFunnel(run.funnelStats);
+                const diagnostics = funnel.find((stage) => stage.key === "eligibility")?.eligibilityDiagnostics;
+                const eligibilityFailed = run.status === "failed" && run.errorMessage?.startsWith("eligibility_");
 
                 return (
                   <Fragment key={run.id}>
@@ -237,6 +231,7 @@ export function RunHistoryList({
                             variant="outline"
                             className="max-w-md whitespace-normal"
                           >
+                            {eligibilityFailed && "Eligibility evaluation failed. "}
                             {run.blockedReason || run.errorMessage}
                           </Badge>
                         )}
@@ -268,6 +263,12 @@ export function RunHistoryList({
                               </Fragment>
                             ))}
                           </div>
+                          {diagnostics && (
+                            <RunEligibilityDetails
+                              diagnostics={diagnostics}
+                              partialBoards={/\d+ of \d+ boards unreachable/.test(run.errorMessage ?? "")}
+                            />
+                          )}
                         </TableCell>
                       </TableRow>
                     )}

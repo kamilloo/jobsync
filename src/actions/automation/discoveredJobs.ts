@@ -103,7 +103,7 @@ export async function getDiscoveredJobs(options?: {
 
 export async function getDiscoveredJobById(id: string): Promise<{
   success: boolean;
-  data?: DiscoveredJob & { parsedMatchData: object | null };
+  data?: DiscoveredJob & { parsedMatchData: ReturnType<typeof parseMatchData> };
   message?: string;
 }> {
   try {

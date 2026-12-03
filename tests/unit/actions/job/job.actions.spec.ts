@@ -1,3 +1,4 @@
+import { reviewAssessment } from "../../../fixtures/eligibility";
 import {
   addJob,
   createLocation,
@@ -39,6 +40,7 @@ vi.mock("@/generated/prisma/client", () => {
     job: {
       findMany: vi.fn(),
       findUnique: vi.fn(),
+      updateMany: vi.fn(),
       findFirst: vi.fn(),
       count: vi.fn(),
       groupBy: vi.fn(),
@@ -1657,12 +1659,14 @@ describe("jobActions", () => {
         success: false,
         message: "Not authenticated",
       });
-      expect(prisma.job.update).not.toHaveBeenCalled();
+      expect(prisma.job.updateMany).not.toHaveBeenCalled();
     });
 
     it("should save match score and data successfully", async () => {
       (getCurrentUser as any).mockResolvedValue(mockUser);
-      (prisma.job.update as any).mockResolvedValue({});
+      const currentMatchData = JSON.stringify({ prerankScore: 0.6, eligibilityAssessment: reviewAssessment });
+      vi.mocked(prisma.job.findFirst).mockResolvedValueOnce({ matchData: currentMatchData } as never);
+      vi.mocked(prisma.job.updateMany).mockResolvedValueOnce({ count: 1 });
 
       const matchData = JSON.stringify({
         matchScore: 85,
@@ -1670,23 +1674,26 @@ describe("jobActions", () => {
         resumeId: "resume-1",
         resumeTitle: "My Resume",
         matchedAt: "2026-03-29T00:00:00.000Z",
+        eligibilityAssessment: { eligibility: "eligible" },
       });
 
       const result = await saveJobMatchResult("job-id", 85, matchData);
 
       expect(result).toStrictEqual({ success: true });
-      expect(prisma.job.update).toHaveBeenCalledTimes(1);
-      expect(prisma.job.update).toHaveBeenCalledWith({
-        where: { id: "job-id", userId: mockUser.id },
-        data: { matchScore: 85, matchData },
+      expect(prisma.job.updateMany).toHaveBeenCalledTimes(1);
+      expect(prisma.job.updateMany).toHaveBeenCalledWith({
+        where: { AND: [{ id: "job-id", userId: mockUser.id }, { matchData: currentMatchData }] },
+        data: { matchScore: 85, matchData: expect.any(String) },
+      });
+      const written = vi.mocked(prisma.job.updateMany).mock.calls[0][0]?.data.matchData;
+      expect(JSON.parse(String(written))).toMatchObject({
+        matchScore: 85, summary: "Good match", prerankScore: 0.6, eligibilityAssessment: reviewAssessment,
       });
     });
 
     it("should handle database errors", async () => {
       (getCurrentUser as any).mockResolvedValue(mockUser);
-      (prisma.job.update as any).mockRejectedValue(
-        new Error("Record not found"),
-      );
+      vi.mocked(prisma.job.findFirst).mockRejectedValueOnce(new Error("Record not found"));
 
       const result = await saveJobMatchResult("job-id", 75, "{}");
 

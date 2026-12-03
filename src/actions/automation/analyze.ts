@@ -1,6 +1,7 @@
 "use server";
 
 import { buildLlmMatchData } from "@/lib/ai/jobMatch/matchResult";
+import { writeMatchResult } from "@/lib/ai/jobMatch/writeMatchResult";
 import db from "@/lib/db";
 import { requireUser } from "../shared";
 import { runTrackedGeneration } from "@/lib/ai/trackedGeneration";
@@ -117,10 +118,12 @@ export async function analyzeDiscoveredJob(jobId: string): Promise<{
         (job.descriptionCompleteness as DescriptionCompleteness | null) ?? undefined,
     });
 
-    await db.job.update({
-      where: { id: jobId, userId: user.id },
-      data: { matchScore: scores.matchScore, matchData },
-    });
+    const saved = await writeMatchResult(
+      { id: jobId, userId: user.id, automationId: { not: null } },
+      scores.matchScore,
+      matchData,
+    );
+    if (!saved) return { success: false, message: "Discovered job not found" };
 
     return { success: true, matchScore: scores.matchScore };
   } catch (error) {
