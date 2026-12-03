@@ -266,7 +266,9 @@ export function RunHistoryList({
                           {diagnostics && (
                             <RunEligibilityDetails
                               diagnostics={diagnostics}
-                              partialBoards={/\d+ of \d+ boards unreachable/.test(run.errorMessage ?? "")}
+                              partialBoards={
+                                diagnostics.partialBoards ?? /\d+ of \d+ boards unreachable/.test(run.errorMessage ?? "")
+                              }
                             />
                           )}
                         </TableCell>

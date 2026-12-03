@@ -134,12 +134,13 @@ describe("RunHistoryList", () => {
 });
 
 it.each([
-  ["completed", null],
-  ["completed_with_errors", "1 of 2 boards unreachable"],
-  ["cancelled", null],
-  ["failed", "Ranking failed"],
-] as const)("shows completed diagnostics with terminal status %s", async (status, errorMessage) => {
-  renderList({ runs: [makeRun({ status, errorMessage, funnelStats: JSON.stringify([eligibilityStage]) })] });
+  ["completed", null, undefined],
+  ["completed_with_errors", "1 of 2 boards unreachable", true],
+  ["cancelled", null, true],
+  ["failed", "Ranking failed", true],
+] as const)("shows completed diagnostics with terminal status %s", async (status, errorMessage, partialBoards) => {
+  const stage = { ...eligibilityStage, eligibilityDiagnostics: { ...eligibilityStage.eligibilityDiagnostics, partialBoards } };
+  renderList({ runs: [makeRun({ status, errorMessage, funnelStats: JSON.stringify([stage]) })] });
   expect(screen.getByText(status.replace("_", " "))).toBeInTheDocument();
   expect(screen.getByText(/Passed eligibility/)).toHaveTextContent("Passed eligibility 2");
   const section = within(screen.getByRole("region", { name: "Eligibility diagnostics" }));
@@ -154,7 +155,19 @@ it.each([
   expect(disclosure.parentElement).toHaveAttribute("open");
   expect(section.getByText(/Unrecognized eligibility reason/).nextElementSibling).toHaveTextContent("1");
   expect(section.getByText("Reason unavailable from the eligibility service").nextElementSibling).toHaveTextContent("1");
-  expect(Boolean(section.queryByText(/reachable boards/))).toBe(status === "completed_with_errors");
+  expect(Boolean(section.queryByText(/reachable boards/))).toBe(Boolean(partialBoards));
+  if (errorMessage) expect(screen.getByText(errorMessage)).toBeInTheDocument();
+});
+
+it("shows the reachable-board note for older diagnostics with a partial-board error message", () => {
+  const run = makeRun({
+    status: "completed_with_errors",
+    errorMessage: "1 of 2 boards unreachable",
+    funnelStats: JSON.stringify([eligibilityStage]),
+  });
+  renderList({ runs: [run] });
+  const section = within(screen.getByRole("region", { name: "Eligibility diagnostics" }));
+  expect(section.getByText(/reachable boards/)).toBeInTheDocument();
 });
 
 it("renders an empty complete evaluation without a percentage", () => {

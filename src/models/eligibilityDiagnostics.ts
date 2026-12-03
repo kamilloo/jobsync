@@ -23,6 +23,8 @@ const categorySchema = z.object({
 
 const diagnosticsSchema = z.object({
   version: z.literal(1),
+  // Present when discovery continued with only a subset of configured boards.
+  partialBoards: z.literal(true).optional().catch(undefined),
   evaluated: countSchema,
   eligible: countSchema,
   review: countSchema,

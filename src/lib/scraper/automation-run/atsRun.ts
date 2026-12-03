@@ -214,7 +214,7 @@ export async function runAtsRun(
           key: "eligibility",
           label: "Passed eligibility",
           count: diagnostics.passing,
-          eligibilityDiagnostics: diagnostics,
+          eligibilityDiagnostics: { ...diagnostics, ...(boardErrors.length > 0 && { partialBoards: true }) },
         },
       ];
       automationLogger.log(
@@ -521,7 +521,7 @@ export async function runAtsRun(
     automationLogger.endRun(automation.id);
 
     return await finalizeRun(runId, {
-      ...(signal?.aborted ? { status: "cancelled" as const } : outcome(aiError)),
+      ...(signal?.aborted ? { status: "cancelled" as const, boardErrors } : outcome(aiError)),
       funnelStats: buildFunnel(analyzed, highlighted),
       jobsSearched,
       jobsDeduplicated,
@@ -571,7 +571,7 @@ export async function runAtsRun(
       status: "failed",
       errorMessage: message,
       funnelStats,
-      ...(eligibilityFailure && { boardErrors }),
+      ...((eligibilityFailure || completedFunnel) && { boardErrors }),
       jobsSearched: eligibilityFailure || completedFunnel ? jobsSearched : 0,
       jobsDeduplicated: eligibilityFailure || completedFunnel ? jobsDeduplicated : 0,
       jobsProcessed: 0,

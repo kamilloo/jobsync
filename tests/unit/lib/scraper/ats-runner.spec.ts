@@ -489,8 +489,9 @@ describe("runAutomation (lever)", () => {
         boardErrors: partial ? [{ ...errors[0], name: "Globex" }] : [],
       }));
       expect(logs()).toContain("all evaluated jobs were rejected by eligibility");
-      expect(persistedDiagnostics()).toMatchObject({
-        evaluated: 1, rejected: 1, passing: 0, rejectionRate: 1,
+      expect(persistedDiagnostics()).toEqual({
+        version: 1, evaluated: 1, eligible: 0, review: 0, rejected: 1, passing: 0, rejectionRate: 1,
+        ...(partial && { partialBoards: true }),
         rejectionCountsByReason: [{ code: "missing_reason_code", count: 1 }],
       });
       expectNoDownstreamCalls();
@@ -581,19 +582,26 @@ describe("runAutomation (lever)", () => {
       const first = makeJob("Frontend Engineer");
       const second = makeJob("Frontend Engineer");
       vi.stubEnv("ELIGIBILITY_BATCH_SIZE", "1");
-      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [first, second], errors: [] });
+      const automation = withLeverConfig({
+        companies: [{ name: "Acme", token: "acme" }, { name: "Globex", token: "globex" }],
+      });
+      const failedBoard = { token: "globex", name: "Globex", reason: "timed out" };
+      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [first, second], errors: [failedBoard] });
       mockAssessments(assessment(first, "eligible"));
       eligibilityFetch.mockImplementationOnce(async () => {
         expect(persistedDiagnostics()).toBeUndefined();
-      expectNoDownstreamCalls();
+        expectNoDownstreamCalls();
         return new Response(null, { status: 503 });
       });
 
-      const result = await runAutomation(leverAutomation);
+      const result = await runAutomation(automation);
 
       expect(eligibilityFetch).toHaveBeenCalledTimes(2);
       expect(result).toMatchObject({ status: "failed", errorMessage: "eligibility_http", jobsSaved: 0 });
       expect(persistedDiagnostics()).toBeUndefined();
+      expect(recordRunNotifications).toHaveBeenCalledWith("run1", expect.objectContaining({
+        status: "failed", errorMessage: "eligibility_http", boardErrors: [failedBoard],
+      }));
       expectNoDownstreamCalls();
     });
 
@@ -636,33 +644,53 @@ describe("runAutomation (lever)", () => {
     it.each(["failed", "cancelled"] as const)("persists the measured prefix when ranking leaves the run %s", async (status) => {
       const job = makeJob("Frontend Engineer");
       const controller = new AbortController();
-      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [job], errors: [] });
+      const automation = withLeverConfig({
+        companies: [{ name: "Acme", token: "acme" }, { name: "Globex", token: "globex" }],
+      });
+      const failedBoard = { token: "globex", name: "Globex", reason: "timed out" };
+      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [job], errors: [failedBoard] });
       mockAssessments(assessment(job, "review"));
       vi.mocked(runAtsPipeline).mockImplementationOnce(() => {
         if (status === "cancelled") controller.abort();
         throw new Error("Unable to rank");
       });
 
-      const result = await runAutomation(leverAutomation, controller.signal);
+      const result = await runAutomation(automation, controller.signal);
+      const errorMessage = status === "failed" ? "Unable to rank" : undefined;
       expect(result.status).toBe(status);
+      expect(result.errorMessage).toBe(errorMessage);
+      expect(recordRunNotifications).toHaveBeenCalledWith("run1", expect.objectContaining({
+        status, boardErrors: [failedBoard],
+      }));
       expect(persistedFunnel().map(({ key }) => key)).toEqual(["fetched", "dedup", "eligibility"]);
-      expect(persistedDiagnostics()).toMatchObject({ evaluated: 1, review: 1, passing: 1, rejected: 0 });
+      expect(persistedDiagnostics()).toEqual({
+        version: 1, partialBoards: true, evaluated: 1, eligible: 0, review: 1,
+        passing: 1, rejected: 0, rejectionRate: 0, rejectionCountsByReason: [],
+      });
       expectNoDownstreamCalls();
     });
 
     it("keeps complete diagnostics after cancellation during AI analysis", async () => {
       const job = makeJob("Frontend Engineer");
       const controller = new AbortController();
-      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [job], errors: [] });
+      const automation = withLeverConfig({
+        companies: [{ name: "Acme", token: "acme" }, { name: "Globex", token: "globex" }],
+      });
+      const failedBoard = { token: "globex", name: "Globex", reason: "timed out" };
+      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [job], errors: [failedBoard] });
       mockAssessments(assessment(job, "review"));
       vi.mocked(generateText).mockImplementationOnce(async () => {
         controller.abort();
         throw new Error("Aborted");
       });
 
-      const result = await runAutomation(leverAutomation, controller.signal);
+      const result = await runAutomation(automation, controller.signal);
       expect(result).toMatchObject({ status: "cancelled", jobsSaved: 0 });
-      expect(persistedDiagnostics()).toMatchObject({ evaluated: 1, review: 1, passing: 1 });
+      expect(result.errorMessage).toBeUndefined();
+      expect(persistedDiagnostics()).toEqual({
+        version: 1, partialBoards: true, evaluated: 1, eligible: 0, review: 1,
+        passing: 1, rejected: 0, rejectionRate: 0, rejectionCountsByReason: [],
+      });
       expect(prisma.job.create).not.toHaveBeenCalled();
     });
 
