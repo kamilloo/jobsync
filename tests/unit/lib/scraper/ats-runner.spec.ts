@@ -49,6 +49,8 @@ vi.mock("@/lib/ai/provider-registry.server", () => ({
 }));
 
 vi.mock("ai", () => ({ generateText: vi.fn() }));
+vi.mock("@/lib/scraper/ats/rank", { spy: true });
+vi.mock("@/lib/scraper/automation-run/eligibility", { spy: true });
 
 vi.mock("@/lib/notifications/record", () => ({
   recordRunNotifications: vi.fn(),
@@ -64,8 +66,16 @@ import { searchGreenhouseJobs } from "@/lib/scraper/greenhouse";
 import { searchLeverJobs } from "@/lib/scraper/lever";
 import { generateText } from "ai";
 import { recordRunNotifications } from "@/lib/notifications/record";
+import { automationLogger } from "@/lib/automation-logger";
+import { buildIdf, locationMatches, scoreJob } from "@/lib/scraper/ats/rank";
+import {
+  EligibilityError,
+  evaluateEligibility,
+  type EligibilityAssessment,
+} from "@/lib/scraper/automation-run/eligibility";
 import type { Automation } from "@/models/automation.model";
 
+const eligibilityFetch = vi.fn<typeof fetch>();
 function makeJob(title: string, description = "", extra = {}) {
   return {
     title,
@@ -104,9 +114,52 @@ const leverAutomation: Automation = {
   updatedAt: new Date(),
 };
 
+function withLeverConfig(overrides: Record<string, unknown>): Automation {
+  const { lever } = JSON.parse(leverAutomation.sourceConfig!);
+  return {
+    ...leverAutomation,
+    sourceConfig: JSON.stringify({ lever: { ...lever, ...overrides } }),
+  };
+}
+
+function assessment(
+  job: { url: string },
+  eligibility: EligibilityAssessment["eligibility"],
+): EligibilityAssessment {
+  return {
+    key: `jobsync:default:${job.url}`,
+    eligibility,
+    score: 73,
+    ai_transition_score: 38,
+    reasons: ["reason"],
+    concerns: ["concern"],
+    evidence: ["evidence"],
+    ai_analyzed: false,
+    ai_backend: null,
+    eligibility_factors: { location: eligibility, remote: eligibility },
+  };
+}
+
+function mockAssessments(...assessments: EligibilityAssessment[]) {
+  eligibilityFetch.mockResolvedValueOnce(Response.json({ assessments }));
+}
+
+function expectNoDownstreamCalls() {
+  expect(scoreJob).not.toHaveBeenCalled();
+  expect(generateText).not.toHaveBeenCalled();
+  expect(prisma.job.create).not.toHaveBeenCalled();
+}
+
+function logs() {
+  return automationLogger.getLogs(leverAutomation.id).map((entry) => entry.message).join("\n");
+}
+
 describe("runAutomation (lever)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("ELIGIBILITY_ENABLED", "false");
+    eligibilityFetch.mockReset();
+    vi.stubGlobal("fetch", eligibilityFetch);
 
     (prisma.automationRun.create as any).mockResolvedValue({ id: "run1" });
     (prisma.automationRun.update as any).mockResolvedValue({
@@ -146,6 +199,11 @@ describe("runAutomation (lever)", () => {
     });
   });
 
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
   it("dispatches to the Lever provider (reads the lever config key), not Greenhouse", async () => {
     (searchLeverJobs as any).mockResolvedValue({
       jobs: [makeJob("Frontend Engineer", "React")],
@@ -162,6 +220,15 @@ describe("runAutomation (lever)", () => {
       { name: "Acme", token: "acme", host: "eu" },
     ]);
     expect(result.jobsSaved).toBe(1);
+    expect(evaluateEligibility).not.toHaveBeenCalled();
+    expect(eligibilityFetch).not.toHaveBeenCalled();
+    expect(result).toHaveProperty("funnelStats", JSON.stringify([
+      { key: "fetched", label: "Fetched", count: 1 },
+      { key: "dedup", label: "New", count: 1 },
+      { key: "floor", label: "Relevant", count: 1 },
+      { key: "analyzed", label: "Analyzed", count: 1 },
+      { key: "highlighted", label: "Strong match", count: 1 },
+    ]));
   });
 
   it("does not save an analyzed job scoring below the match threshold", async () => {
@@ -276,6 +343,238 @@ describe("runAutomation (lever)", () => {
 
     const createArg = (prisma.job.create as any).mock.calls[0][0];
     expect("tags" in createArg.data).toBe(false);
+  });
+
+  it("keeps the disabled zero-relevance diagnostic for already saved matches", async () => {
+    const saved = makeJob("Frontend Engineer");
+    const newJob = makeJob("Cook");
+    vi.mocked(prisma.job.findMany).mockResolvedValue([{ jobUrl: saved.url }] as never);
+    vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [saved, newJob], errors: [] });
+
+    const result = await runAutomation(leverAutomation);
+
+    expect(result).toMatchObject({ status: "completed", jobsDeduplicated: 1, jobsSaved: 0 });
+    expect(logs()).toContain("all 1 matching job(s) on these boards are already in your list");
+    expect(scoreJob).toHaveBeenCalledTimes(3);
+    expect(eligibilityFetch).not.toHaveBeenCalled();
+  });
+
+  describe("eligibility gate", () => {
+    beforeEach(() => {
+      vi.stubEnv("ELIGIBILITY_ENABLED", "true");
+      vi.stubEnv("ELIGIBILITY_API_URL", "https://eligibility.example");
+      vi.stubEnv("ELIGIBILITY_BATCH_SIZE", "100");
+      vi.stubEnv("ELIGIBILITY_TIMEOUT_MS", "5000");
+    });
+
+    it.each(["strong match", "failed match", "unavailable AI"] as const)(
+      "ranks only passing jobs and saves only those jobs with %s",
+      async (outcome) => {
+        const rejected = makeJob("Frontend Engineer", "React rejected posting");
+        const overflow = makeJob("Frontend Engineer", "Overflow posting");
+        const review = makeJob("Frontend Engineer", "React review posting");
+        const offLocation = makeJob("Frontend Engineer", "Off-location posting", { location: "Berlin" });
+        const jobs = [rejected, overflow, review, offLocation, { ...review }];
+        const automation = withLeverConfig({ topK: 1, strictLocation: true, locations: ["Remote"], keywords: ["react"] });
+        vi.mocked(searchLeverJobs).mockResolvedValue({ jobs, errors: [] });
+        mockAssessments(assessment(rejected, "rejected"), assessment(overflow, "eligible"), assessment(review, "review"));
+        if (outcome === "failed match") {
+          vi.mocked(generateText).mockRejectedValueOnce(new Error("match failed"));
+        } else if (outcome === "unavailable AI") {
+          vi.mocked(generateText).mockRejectedValueOnce(new Error("fetch failed"));
+        }
+
+        // A request signal is supplied by manual runs. Scheduled runs also
+        // enter runAutomation, without a parent signal.
+        const result = await runAutomation(
+          automation,
+          outcome === "strong match" ? new AbortController().signal : undefined,
+        );
+
+        expect(evaluateEligibility).toHaveBeenCalledExactlyOnceWith(
+          [rejected, overflow, review], { signal: expect.any(AbortSignal) },
+        );
+        expect(locationMatches).toHaveBeenCalledTimes(4);
+        expect(buildIdf).toHaveBeenCalledExactlyOnceWith(jobs);
+        expect(vi.mocked(scoreJob).mock.calls.map(([job]) => job)).toEqual([overflow, review]);
+        expect(generateText).toHaveBeenCalledTimes(1);
+        expect(vi.mocked(generateText).mock.calls[0][0].prompt).toContain("React review posting");
+        expect(vi.mocked(prisma.job.create).mock.calls.map(([{ data }]) => data.jobUrl))
+          .toEqual([overflow.url, review.url]);
+        const savedMatches = vi.mocked(prisma.job.create).mock.calls.map(([{ data }]) =>
+          JSON.parse(data.matchData as string),
+        );
+        expect(savedMatches.map(({ analyzed }) => analyzed))
+          .toEqual([false, outcome === "strong match"]);
+        expect(savedMatches[1]).not.toHaveProperty("eligibility");
+        expect(savedMatches[1]).not.toHaveProperty("ai_transition_score");
+        expect(result).toMatchObject({
+          status: outcome === "unavailable AI" ? "completed_with_errors" : "completed",
+          jobsSearched: 5, jobsDeduplicated: 4, jobsSaved: 2,
+          jobsMatched: outcome === "strong match" ? 1 : 0,
+        });
+        expect(JSON.parse((result as { funnelStats?: string }).funnelStats ?? "[]")).toEqual([
+          { key: "fetched", label: "Fetched", count: 5 },
+          { key: "dedup", label: "New", count: 4 },
+          { key: "located", label: "In location", count: 3 },
+          { key: "eligibility", label: "Passed eligibility", count: 2 },
+          { key: "floor", label: "Relevant", count: 2 },
+          { key: "analyzed", label: "Analyzed", count: outcome === "strong match" ? 1 : 0 },
+          { key: "highlighted", label: "Strong match", count: outcome === "strong match" ? 1 : 0 },
+        ]);
+        expect(logs()).toContain("3 jobs: 1 eligible, 1 for review, 1 rejected, 2 passing");
+      },
+    );
+
+    it.each([false, true])("completes an all-rejected run with partial board failure=%s", async (partial) => {
+      const job = makeJob("Frontend Engineer");
+      const automation = withLeverConfig({
+        companies: [{ name: "Acme", token: "acme" }, { name: "Globex", token: "globex" }],
+      });
+      const errors = partial ? [{ token: "globex", reason: "timed out" }] : [];
+      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [job], errors });
+      mockAssessments(assessment(job, "rejected"));
+
+      const result = await runAutomation(automation);
+
+      expect(result).toMatchObject({
+        status: partial ? "completed_with_errors" : "completed",
+        jobsSearched: 1, jobsDeduplicated: 1, jobsProcessed: 0, jobsSaved: 0,
+      });
+      expect(result.errorMessage).toBe(partial ? "1 of 2 boards unreachable" : undefined);
+      expect(recordRunNotifications).toHaveBeenCalledWith("run1", expect.objectContaining({
+        boardErrors: partial ? [{ ...errors[0], name: "Globex" }] : [],
+      }));
+      expect(logs()).toContain("all evaluated jobs were rejected by eligibility");
+      expectNoDownstreamCalls();
+    });
+
+    it("does not re-rank rejected or already saved jobs for a lexical zero result", async () => {
+      const rejected = makeJob("Frontend Engineer");
+      const review = makeJob("Cook");
+      const saved = makeJob("Frontend Engineer");
+      vi.mocked(prisma.job.findMany).mockResolvedValue([{ jobUrl: saved.url }] as never);
+      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [rejected, review, saved], errors: [] });
+      mockAssessments(assessment(rejected, "rejected"), assessment(review, "review"));
+
+      const result = await runAutomation(leverAutomation);
+
+      expect(result).toMatchObject({ status: "completed", jobsSaved: 0 });
+      expect(vi.mocked(scoreJob).mock.calls.map(([job]) => job)).toEqual([review]);
+      expect(logs()).toContain("none of the 1 job(s) passing eligibility cleared lexical relevance");
+      expect(logs()).not.toContain("already in your list");
+    });
+
+    it.each([
+      ["location", "none of the 1 new job(s) matched your location filter"],
+      ["deduplication", "no new jobs after deduplication"],
+    ])("reports zero candidates after %s without evaluating", async (stage, message) => {
+      const job = makeJob("Frontend Engineer");
+      if (stage === "deduplication") {
+        vi.mocked(prisma.job.findMany).mockResolvedValue([{ jobUrl: job.url }] as never);
+      }
+      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [job], errors: [] });
+
+      const result = await runAutomation(withLeverConfig({ strictLocation: true, locations: ["Berlin"] }));
+
+      expect(result).toMatchObject({ status: "completed", jobsSaved: 0 });
+      expect(logs()).toContain(message);
+      expect(logs()).toContain("Eligibility evaluated 0 jobs: 0 eligible, 0 for review, 0 rejected, 0 passing");
+      expect(evaluateEligibility).not.toHaveBeenCalled();
+      expect(eligibilityFetch).not.toHaveBeenCalled();
+      expectNoDownstreamCalls();
+    });
+
+    it.each([
+      ["network", () => eligibilityFetch.mockRejectedValueOnce(new Error("sensitive exception"))],
+      ["http", () => eligibilityFetch.mockResolvedValueOnce(new Response("sensitive exception", { status: 503 }))],
+      ["count_mismatch", () => mockAssessments()],
+      ["invalid_response", () => eligibilityFetch.mockResolvedValueOnce(Response.json({ assessments: [{}] }))],
+      ["identity_mismatch", () => mockAssessments(assessment({ url: "https://wrong.example" }, "eligible"))],
+      ["configuration", () => vi.stubEnv("ELIGIBILITY_API_URL", "https://user:password@eligibility.example")],
+    ] as const)("fails closed with a safe %s category and discovery counts", async (code, configure) => {
+      const job = makeJob("Frontend Engineer");
+      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [job, { ...job }], errors: [] });
+      configure();
+
+      const result = await runAutomation(leverAutomation);
+
+      expect(result).toMatchObject({
+        status: "failed", errorMessage: `eligibility_${code}`,
+        jobsSearched: 2, jobsDeduplicated: 1, jobsProcessed: 0, jobsSaved: 0,
+      });
+      expect(logs()).toContain(`eligibility_${code}`);
+      expect(logs()).not.toMatch(/sensitive exception|password/);
+      expectNoDownstreamCalls();
+    });
+
+    it("waits for the entire batch before ranking or saving when a later chunk fails", async () => {
+      const first = makeJob("Frontend Engineer");
+      const second = makeJob("Frontend Engineer");
+      vi.stubEnv("ELIGIBILITY_BATCH_SIZE", "1");
+      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [first, second], errors: [] });
+      mockAssessments(assessment(first, "eligible"));
+      eligibilityFetch.mockImplementationOnce(async () => {
+        expectNoDownstreamCalls();
+        return new Response(null, { status: 503 });
+      });
+
+      const result = await runAutomation(leverAutomation);
+
+      expect(eligibilityFetch).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({ status: "failed", errorMessage: "eligibility_http", jobsSaved: 0 });
+      expectNoDownstreamCalls();
+    });
+
+    it.each([false, true])("cancels before or during evaluation (during=%s)", async (during) => {
+      const controller = new AbortController();
+      const job = makeJob("Frontend Engineer");
+      vi.mocked(searchLeverJobs).mockImplementationOnce(async () => {
+        if (!during) controller.abort();
+        return { jobs: [job], errors: [] };
+      });
+      if (during) {
+        eligibilityFetch.mockImplementationOnce(async (_url, init) => {
+          controller.abort();
+          init?.signal?.throwIfAborted();
+          throw new Error("Expected the request signal to abort");
+        });
+      }
+
+      const result = await runAutomation(leverAutomation, controller.signal);
+
+      expect(result).toMatchObject({
+        status: "cancelled", jobsSearched: 1, jobsDeduplicated: during ? 1 : 0, jobsSaved: 0,
+      });
+      expect(result.errorMessage).toBeUndefined();
+      expect(eligibilityFetch).toHaveBeenCalledTimes(during ? 1 : 0);
+      expectNoDownstreamCalls();
+    });
+
+    it("checks runner cancellation even if evaluation returns successfully", async () => {
+      const controller = new AbortController();
+      const job = makeJob("Frontend Engineer");
+      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [job], errors: [] });
+      vi.mocked(evaluateEligibility).mockImplementationOnce(async () => {
+        controller.abort();
+        return [assessment(job, "rejected")];
+      });
+
+      const result = await runAutomation(leverAutomation, controller.signal);
+
+      expect(result).toMatchObject({ status: "cancelled", jobsDeduplicated: 1, jobsSaved: 0 });
+      expectNoDownstreamCalls();
+    });
+
+    it("treats a client cancellation as cancelled even without a parent abort", async () => {
+      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [makeJob("Frontend Engineer")], errors: [] });
+      vi.mocked(evaluateEligibility).mockRejectedValueOnce(new EligibilityError("cancelled", "cancelled"));
+
+      const result = await runAutomation(leverAutomation);
+
+      expect(result).toMatchObject({ status: "cancelled", jobsDeduplicated: 1, jobsSaved: 0 });
+      expectNoDownstreamCalls();
+    });
   });
 
   describe("board failures", () => {

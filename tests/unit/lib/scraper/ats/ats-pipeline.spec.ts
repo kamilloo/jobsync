@@ -1,4 +1,4 @@
-import { runAtsPipeline } from "@/lib/scraper/ats/pipeline";
+import { filterAtsLocations, runAtsPipeline } from "@/lib/scraper/ats/pipeline";
 import { APP_CONSTANTS } from "@/lib/constants";
 import type { JobDetails } from "@/lib/scraper/types";
 
@@ -120,6 +120,27 @@ describe("runAtsPipeline", () => {
       [],
     );
     expect(result.funnel.located).toBe(1); // only Canada; Berlin + Remote dropped
+  });
+
+  it("preserves counts and ranks only supplied candidates after the location stage", () => {
+    const strict = { ...config, strictLocation: true };
+    const weakest = job({ title: "Frontend Engineer", location: "Canada" });
+    const strongest = job({ title: "Frontend Engineer", location: "Canada", description: "react typescript" });
+    const middle = job({ title: "Frontend Engineer", location: "Canada", description: "react" });
+    const rejected = job({ title: "Frontend Engineer", location: "Canada", description: "react typescript" });
+    const offLocation = Array.from({ length: 10 }, () => job({ title: "Cook", location: "Berlin" }));
+    const jobs = [weakest, strongest, middle, rejected, ...offLocation];
+    const located = filterAtsLocations(jobs, strict)!;
+    expect(located).toEqual([weakest, strongest, middle, rejected]);
+
+    const result = runAtsPipeline(located.filter((job) => job !== rejected), strict, [], {
+      k: 1, cap: 2, corpus: jobs,
+      afterLocation: { deduped: jobs.length, located: located.length },
+    });
+
+    expect(result.toAnalyze.map(({ job }) => job)).toEqual([strongest]);
+    expect(result.toSaveUnanalyzed.map(({ job }) => job)).toEqual([middle]);
+    expect(result.funnel).toMatchObject({ deduped: 14, located: 4, floorSurvivors: 3, scoreCut: 0, relevant: 2 });
   });
 
   it("sorts toAnalyze by score descending", () => {
