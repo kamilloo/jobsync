@@ -184,10 +184,10 @@ async function requestBatch(
 
 export async function evaluateEligibility(
   jobs: readonly JobDetails[],
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; config?: EligibilityConfig } = {},
 ): Promise<EligibilityAssessment[]> {
   if (jobs.length === 0) return [];
-  const config = readEligibilityConfig();
+  const config = options.config ?? readEligibilityConfig();
   if (!config.enabled) return [];
   if (options.signal?.aborted) throw cancelled();
 

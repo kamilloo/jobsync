@@ -136,10 +136,10 @@ export async function runAtsRun(
 
     signal?.throwIfAborted();
     evaluatingEligibility = true;
-    const eligibilityEnabled = readEligibilityConfig().enabled;
-    evaluatingEligibility = eligibilityEnabled;
+    const eligibilityConfig = readEligibilityConfig();
+    evaluatingEligibility = eligibilityConfig.enabled;
 
-    if (!eligibilityEnabled && jobsDeduplicated === 0) {
+    if (!eligibilityConfig.enabled && jobsDeduplicated === 0) {
       automationLogger.log(
         automation.id,
         "info",
@@ -161,7 +161,7 @@ export async function runAtsRun(
     let candidates = dedupedJobs;
     let afterLocation: { deduped: number; located: number | null } | undefined;
 
-    if (eligibilityEnabled) {
+    if (eligibilityConfig.enabled) {
       const located = filterAtsLocations(dedupedJobs, config);
       const toEvaluate = located ?? dedupedJobs;
       afterLocation = { deduped: jobsDeduplicated, located: located?.length ?? null };
@@ -180,9 +180,13 @@ export async function runAtsRun(
       );
       signal?.throwIfAborted();
       const assessments = toEvaluate.length
-        ? await evaluateEligibility(toEvaluate, { signal })
+        ? await evaluateEligibility(toEvaluate, { signal, config: eligibilityConfig })
         : [];
       signal?.throwIfAborted();
+
+      if (assessments.length !== toEvaluate.length) {
+        throw new EligibilityError("count_mismatch", "Eligibility returned an unexpected number of assessments.");
+      }
 
       const counts = { eligible: 0, review: 0, rejected: 0 };
       // The client validates the count and ordered URL-based identity for
@@ -263,7 +267,7 @@ export async function runAtsRun(
           count: pipeline.funnel.located,
         });
       }
-      if (eligibilityEnabled) {
+      if (eligibilityConfig.enabled) {
         stages.push({ key: "eligibility", label: "Passed eligibility", count: approved.size });
       }
       stages.push({
@@ -283,7 +287,7 @@ export async function runAtsRun(
     if (pipeline.funnel.relevant === 0) {
       const locationReason = `none of the ${jobsDeduplicated} new job(s) matched your location filter (${config.locations.join(", ")})`;
       let reason: string;
-      if (eligibilityEnabled) {
+      if (eligibilityConfig.enabled) {
         if (jobsDeduplicated === 0) {
           reason = "no new jobs after deduplication";
         } else if (pipeline.funnel.located === 0) {

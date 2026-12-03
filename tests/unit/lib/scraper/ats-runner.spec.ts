@@ -364,7 +364,7 @@ describe("runAutomation (lever)", () => {
       vi.stubEnv("ELIGIBILITY_ENABLED", "true");
       vi.stubEnv("ELIGIBILITY_API_URL", "https://eligibility.example");
       vi.stubEnv("ELIGIBILITY_BATCH_SIZE", "100");
-      vi.stubEnv("ELIGIBILITY_TIMEOUT_MS", "5000");
+      vi.stubEnv("ELIGIBILITY_API_TIMEOUT_MS", "5000");
     });
 
     it.each(["strong match", "failed match", "unavailable AI"] as const)(
@@ -392,7 +392,16 @@ describe("runAutomation (lever)", () => {
         );
 
         expect(evaluateEligibility).toHaveBeenCalledExactlyOnceWith(
-          [rejected, overflow, review], { signal: expect.any(AbortSignal) },
+          [rejected, overflow, review],
+          {
+            signal: expect.any(AbortSignal),
+            config: {
+              enabled: true,
+              endpoint: new URL("https://eligibility.example/v1/evaluate/batch"),
+              timeoutMs: 5000,
+              batchSize: 100,
+            },
+          },
         );
         expect(locationMatches).toHaveBeenCalledTimes(4);
         expect(buildIdf).toHaveBeenCalledExactlyOnceWith(jobs);
@@ -505,6 +514,22 @@ describe("runAutomation (lever)", () => {
       });
       expect(logs()).toContain(`eligibility_${code}`);
       expect(logs()).not.toMatch(/sensitive exception|password/);
+      expectNoDownstreamCalls();
+    });
+
+    it.each([0, 1])("fails closed when the client unexpectedly returns %i of 2 assessments", async (count) => {
+      const first = makeJob("Frontend Engineer");
+      const second = makeJob("Frontend Engineer");
+      vi.mocked(searchLeverJobs).mockResolvedValue({ jobs: [first, second], errors: [] });
+      vi.mocked(evaluateEligibility).mockResolvedValueOnce([assessment(first, "eligible")].slice(0, count));
+
+      const result = await runAutomation(leverAutomation);
+
+      expect(result).toMatchObject({
+        status: "failed", errorMessage: "eligibility_count_mismatch",
+        jobsSearched: 2, jobsDeduplicated: 2, jobsSaved: 0,
+      });
+      expect(logs()).toContain("eligibility_count_mismatch");
       expectNoDownstreamCalls();
     });
 
