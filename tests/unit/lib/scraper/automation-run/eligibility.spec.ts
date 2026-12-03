@@ -112,6 +112,19 @@ describe("evaluateEligibility", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("uses a supplied enabled snapshot after environment configuration is disabled", async () => {
+    const config = readEligibilityConfig();
+    vi.stubEnv("ELIGIBILITY_ENABLED", "false");
+    vi.stubEnv("ELIGIBILITY_API_URL", undefined);
+    const verdict = assessment(job.url);
+    fetchMock.mockResolvedValueOnce(batch(verdict));
+
+    await expect(evaluateEligibility([job], { config })).resolves.toEqual([verdict]);
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      new URL(`${apiUrl}/v1/evaluate/batch`), expect.any(Object),
+    );
+  });
+
   it("maps supported fields only and does not infer listing verification", async () => {
     const posting = {
       ...job,

@@ -30,31 +30,40 @@ export interface PipelineResult {
   };
 }
 
+type PipelineOptions = {
+  k?: number;
+  cap?: number;
+  corpus?: JobDetails[];
+  // Counts from before a caller's gate, after it has applied strict location.
+  afterLocation?: { deduped: number; located: number | null };
+};
+
+export function filterAtsLocations(
+  jobs: JobDetails[],
+  config: PipelineConfig,
+): JobDetails[] | null {
+  return config.strictLocation && config.locations.length > 0
+    ? jobs.filter((job) => locationMatches(job.location, config.locations))
+    : null;
+}
+
 // Pure funnel: optional strict-location gate -> score -> relevance floor ->
 // cap ceiling -> top-K split. No I/O, no LLM; unit-testable in isolation.
 export function runAtsPipeline(
   fetchedJobs: JobDetails[],
   config: PipelineConfig,
   resumeSkills: string[],
-  options?: { k?: number; cap?: number; corpus?: JobDetails[] },
+  options?: PipelineOptions,
 ): PipelineResult {
   const k = options?.k ?? APP_CONSTANTS.MAX_JOBS_PER_RUN;
   const cap = options?.cap ?? APP_CONSTANTS.ATS_LISTING_CAP;
 
-  const deduped = fetchedJobs.length;
+  const located = options?.afterLocation ? null : filterAtsLocations(fetchedJobs, config);
+  const working = located ?? fetchedJobs;
 
   // Term-rarity weights are derived from the full fetched corpus (pre-dedup) so
   // they stay stable on steady-state runs where few new jobs remain.
   const idf = buildIdf(options?.corpus ?? fetchedJobs);
-
-  const gateActive = config.strictLocation && config.locations.length > 0;
-  const located = gateActive
-    ? fetchedJobs.filter((job) =>
-        locationMatches(job.location, config.locations),
-      )
-    : null;
-
-  const working = located ?? fetchedJobs;
 
   const scored: ScoredJob[] = working.map((job) => {
     const { score, components } = scoreJob(
@@ -88,8 +97,8 @@ export function runAtsPipeline(
     toAnalyze: capped.slice(0, k),
     toSaveUnanalyzed: capped.slice(k),
     funnel: {
-      deduped,
-      located: located ? located.length : null,
+      deduped: options?.afterLocation?.deduped ?? fetchedJobs.length,
+      located: options?.afterLocation ? options.afterLocation.located : located?.length ?? null,
       floorSurvivors: floorSurvivors.length,
       scoreCut: floorSurvivors.length - ranked.length,
       relevant: capped.length,

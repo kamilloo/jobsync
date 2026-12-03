@@ -4,7 +4,7 @@ import type {
   FunnelStage,
 } from "@/models/automation.model";
 import type { AtsProvider } from "../ats/types";
-import { runAtsPipeline } from "../ats/pipeline";
+import { filterAtsLocations, runAtsPipeline } from "../ats/pipeline";
 import type { ScoredJob } from "../ats/pipeline";
 import { dedupeJobs } from "../utils";
 import { getExistingJobDedupeMap } from "@/lib/jobs/jobDedupe";
@@ -19,6 +19,13 @@ import { buildSkillTerms } from "./skillTags";
 import { persistDiscoveredJob, scalePrerank } from "./persist";
 import { matchJobToResume } from "./match";
 import { finalizeRun } from "./finalize";
+import {
+  EligibilityError,
+  evaluateEligibility,
+  readEligibilityConfig,
+  type EligibilityAssessment,
+} from "./eligibility";
+import type { JobDetails } from "../types";
 
 export async function runAtsRun(
   automation: Automation,
@@ -30,25 +37,31 @@ export async function runAtsRun(
   const label = `[${provider.label}]`;
   const config = parseAtsConfig(automation.sourceConfig, automation.jobBoard);
 
-  if (!config || config.companies.length === 0) {
-    automationLogger.log(
-      automation.id,
-      "error",
-      `${label} No companies configured`,
-    );
-    automationLogger.endRun(automation.id);
-    return await finalizeRun(runId, {
-      status: "failed",
-      errorMessage: "no_companies",
-      jobsSearched: 0,
-      jobsDeduplicated: 0,
-      jobsProcessed: 0,
-      jobsMatched: 0,
-      jobsSaved: 0,
-    });
-  }
+  let jobsSearched = 0;
+  let jobsDeduplicated = 0;
+  let boardErrors: BoardFailure[] = [];
+  let evaluatingEligibility = false;
 
   try {
+    signal?.throwIfAborted();
+    if (!config || config.companies.length === 0) {
+      automationLogger.log(
+        automation.id,
+        "error",
+        `${label} No companies configured`,
+      );
+      automationLogger.endRun(automation.id);
+      return await finalizeRun(runId, {
+        status: "failed",
+        errorMessage: "no_companies",
+        jobsSearched: 0,
+        jobsDeduplicated: 0,
+        jobsProcessed: 0,
+        jobsMatched: 0,
+        jobsSaved: 0,
+      });
+    }
+
     automationLogger.log(
       automation.id,
       "info",
@@ -66,12 +79,14 @@ export async function runAtsRun(
     }
 
     const nameByToken = new Map(config.companies.map((c) => [c.token, c.name]));
-    const boardErrors: BoardFailure[] = errors.map((e) => ({
+    boardErrors = errors.map((e) => ({
       token: e.token,
       name: nameByToken.get(e.token) ?? e.token,
       reason: e.reason,
     }));
     const total = config.companies.length;
+    jobsSearched = jobs.length;
+    signal?.throwIfAborted();
 
     if (errors.length > 0 && errors.length === total) {
       const message = `All ${total} boards unreachable`;
@@ -100,7 +115,6 @@ export async function runAtsRun(
       boardErrors,
     });
 
-    const jobsSearched = jobs.length;
     automationLogger.log(
       automation.id,
       "success",
@@ -111,7 +125,7 @@ export async function runAtsRun(
     // Dedup against existing jobs and within this batch.
     const existingKeys = await getExistingJobDedupeMap(automation.userId);
     const dedupedJobs = dedupeJobs(jobs, existingKeys);
-    const jobsDeduplicated = dedupedJobs.length;
+    jobsDeduplicated = dedupedJobs.length;
 
     automationLogger.log(
       automation.id,
@@ -120,12 +134,18 @@ export async function runAtsRun(
       { jobsDeduplicated },
     );
 
-    if (jobsDeduplicated === 0) {
+    signal?.throwIfAborted();
+    evaluatingEligibility = true;
+    const eligibilityConfig = readEligibilityConfig();
+    evaluatingEligibility = eligibilityConfig.enabled;
+
+    if (!eligibilityConfig.enabled && jobsDeduplicated === 0) {
       automationLogger.log(
         automation.id,
         "info",
         `${label} All fetched jobs already saved — nothing new to process`,
       );
+      signal?.throwIfAborted();
       automationLogger.endRun(automation.id);
       return await finalizeRun(runId, {
         ...outcome(null),
@@ -137,6 +157,55 @@ export async function runAtsRun(
       });
     }
 
+    const approved = new Map<JobDetails, EligibilityAssessment>();
+    let candidates = dedupedJobs;
+    let afterLocation: { deduped: number; located: number | null } | undefined;
+
+    if (eligibilityConfig.enabled) {
+      const located = filterAtsLocations(dedupedJobs, config);
+      const toEvaluate = located ?? dedupedJobs;
+      afterLocation = { deduped: jobsDeduplicated, located: located?.length ?? null };
+
+      if (located) {
+        automationLogger.log(
+          automation.id,
+          "info",
+          `${label} ${located.length} jobs remaining after strict location filter`,
+        );
+      }
+      automationLogger.log(
+        automation.id,
+        "info",
+        `${label} Sending ${toEvaluate.length} jobs for eligibility evaluation`,
+      );
+      signal?.throwIfAborted();
+      const assessments = toEvaluate.length
+        ? await evaluateEligibility(toEvaluate, { signal, config: eligibilityConfig })
+        : [];
+      signal?.throwIfAborted();
+
+      if (assessments.length !== toEvaluate.length) {
+        throw new EligibilityError("count_mismatch", "Eligibility returned an unexpected number of assessments.");
+      }
+
+      const counts = { eligible: 0, review: 0, rejected: 0 };
+      // The client validates the count and ordered URL-based identity for
+      // every chunk. Keep each complete assessment by job object for this run.
+      assessments.forEach((assessment, index) => {
+        counts[assessment.eligibility]++;
+        if (assessment.eligibility !== "rejected") {
+          approved.set(toEvaluate[index], assessment);
+        }
+      });
+      candidates = [...approved.keys()];
+      automationLogger.log(
+        automation.id,
+        "info",
+        `${label} Eligibility evaluated ${toEvaluate.length} jobs: ${counts.eligible} eligible, ${counts.review} for review, ${counts.rejected} rejected, ${approved.size} passing`,
+      );
+    }
+    evaluatingEligibility = false;
+
     const resumeSkills = extractResumeSkills(resume);
     const skillTerms = buildSkillTerms(resume);
 
@@ -147,18 +216,21 @@ export async function runAtsRun(
         .map((t) => t.trim().toLowerCase())
         .filter(Boolean),
     ).size;
-    automationLogger.log(
-      automation.id,
-      "info",
-      `${label} Ranking against ${termCount} search term(s) (${config.keywords.length} keyword(s) + ${resumeSkills.length} resume skill(s))`,
-    );
+    if (candidates.length > 0) {
+      automationLogger.log(
+        automation.id,
+        "info",
+        `${label} Ranking against ${termCount} search term(s) (${config.keywords.length} keyword(s) + ${resumeSkills.length} resume skill(s))`,
+      );
+    }
 
-    const pipeline = runAtsPipeline(dedupedJobs, config, resumeSkills, {
+    const pipeline = runAtsPipeline(candidates, config, resumeSkills, {
       corpus: jobs,
       k: config.topK,
+      afterLocation,
     });
 
-    if (config.strictLocation && config.locations.length > 0) {
+    if (!afterLocation && pipeline.funnel.located !== null) {
       automationLogger.log(
         automation.id,
         "info",
@@ -195,6 +267,9 @@ export async function runAtsRun(
           count: pipeline.funnel.located,
         });
       }
+      if (eligibilityConfig.enabled) {
+        stages.push({ key: "eligibility", label: "Passed eligibility", count: approved.size });
+      }
       stages.push({
         key: "floor",
         label: "Relevant",
@@ -210,27 +285,40 @@ export async function runAtsRun(
     };
 
     if (pipeline.funnel.relevant === 0) {
-      // Re-rank the pre-dedup corpus so an exhausted board (everything that
-      // matches is already saved) reads differently from a search that matches
-      // nothing at all. Only pays for itself on this zero path.
-      const beforeDedup = runAtsPipeline(jobs, config, resumeSkills, {
-        corpus: jobs,
-        k: config.topK,
-      });
+      const locationReason = `none of the ${jobsDeduplicated} new job(s) matched your location filter (${config.locations.join(", ")})`;
       let reason: string;
-      if (beforeDedup.funnel.relevant > 0) {
-        reason = `all ${beforeDedup.funnel.relevant} matching job(s) on these boards are already in your list — no new postings since the last run`;
-      } else if (pipeline.funnel.located === 0) {
-        reason = `none of the ${jobsDeduplicated} new job(s) matched your location filter (${config.locations.join(", ")})`;
+      if (eligibilityConfig.enabled) {
+        if (jobsDeduplicated === 0) {
+          reason = "no new jobs after deduplication";
+        } else if (pipeline.funnel.located === 0) {
+          reason = locationReason;
+        } else if (approved.size === 0) {
+          reason = "all evaluated jobs were rejected by eligibility";
+        } else {
+          reason = `none of the ${approved.size} job(s) passing eligibility cleared lexical relevance`;
+        }
       } else {
-        const checked = pipeline.funnel.located ?? jobsDeduplicated;
-        reason = `none of the ${checked} job(s) checked contained any of your ${termCount} search term(s)`;
+        // Distinguish an exhausted board from a search with no lexical matches.
+        const beforeDedup = runAtsPipeline(jobs, config, resumeSkills, {
+          corpus: jobs,
+          k: config.topK,
+        });
+        if (beforeDedup.funnel.relevant > 0) {
+          reason = `all ${beforeDedup.funnel.relevant} matching job(s) on these boards are already in your list — no new postings since the last run`;
+        } else if (pipeline.funnel.located === 0) {
+          reason = locationReason;
+        } else {
+          const checked = pipeline.funnel.located ?? jobsDeduplicated;
+          reason = `none of the ${checked} job(s) checked contained any of your ${termCount} search term(s)`;
+        }
       }
+      signal?.throwIfAborted();
       automationLogger.log(
         automation.id,
         "warning",
         `${label} No relevant jobs found — ${reason}. Run complete.`,
       );
+      signal?.throwIfAborted();
       automationLogger.endRun(automation.id);
       return await finalizeRun(runId, {
         ...outcome(null),
@@ -460,21 +548,29 @@ export async function runAtsRun(
       jobsSaved,
     });
   } catch (error) {
-    // An abort surfaces here as an AbortError; finalize as cancelled, not failed.
-    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
+    const eligibilityCode = error instanceof EligibilityError ? error.code : undefined;
+    if (
+      signal?.aborted ||
+      eligibilityCode === "cancelled" ||
+      (!evaluatingEligibility && error instanceof Error && error.name === "AbortError")
+    ) {
       automationLogger.log(automation.id, "warning", `${label} Run aborted by user`);
       automationLogger.endRun(automation.id);
       return await finalizeRun(runId, {
         status: "cancelled",
-        jobsSearched: 0,
-        jobsDeduplicated: 0,
+        boardErrors,
+        jobsSearched,
+        jobsDeduplicated,
         jobsProcessed: 0,
         jobsMatched: 0,
         jobsSaved: 0,
       });
     }
 
-    const message = error instanceof Error ? error.message : "Unknown error";
+    const eligibilityFailure = evaluatingEligibility || eligibilityCode !== undefined;
+    const message = eligibilityFailure
+      ? `eligibility_${eligibilityCode ?? "unexpected"}`
+      : error instanceof Error ? error.message : "Unknown error";
     automationLogger.log(
       automation.id,
       "error",
@@ -490,8 +586,9 @@ export async function runAtsRun(
     return await finalizeRun(runId, {
       status: "failed",
       errorMessage: message,
-      jobsSearched: 0,
-      jobsDeduplicated: 0,
+      ...(eligibilityFailure && { boardErrors }),
+      jobsSearched: eligibilityFailure ? jobsSearched : 0,
+      jobsDeduplicated: eligibilityFailure ? jobsDeduplicated : 0,
       jobsProcessed: 0,
       jobsMatched: 0,
       jobsSaved: 0,
